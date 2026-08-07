@@ -1,0 +1,107 @@
+const express = require('express');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const { Boom } = require('@hapi/boom');
+const qrcode = require('qrcode');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+let sock;
+let qrCodeData = '';
+let connectionStatus = 'Desconectado';
+
+async function connectToWhatsApp() {
+    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    
+    sock = makeWASocket({
+        auth: state,
+        printQRInTerminal: false
+    });
+
+    sock.udarstven?.on?.('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+        
+        if (qr) {
+            qrCodeData = await qrcode.toDataURL(qr);
+            connectionStatus = 'Esperando escaneo de QR';
+        }
+
+        if (connection === 'close') {
+            const shouldReconnect = (lastDisconnect?.error instanceof Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
+            connectionStatus = 'Desconectado. Reconectando...';
+            if (shouldReconnect) {
+                connectToWhatsApp();
+            }
+        } else if (connection === 'open') {
+            connectionStatus = 'Conectado con éxito';
+            qrCodeData = '';
+        }
+    });
+
+    sock.ev.on('messages.upsert', async m => {
+        // Aquí procesas las conversaciones en tiempo real y disparas el Chatbot
+        const msg = m.messages[0];
+        if (!msg.key.fromMe && m.type === 'notify') {
+            const remoteJid = msg.key.remoteJid;
+            const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text;
+            console.log(Mensaje recibido de ${remoteJid}: ${text});
+            
+            // Ejemplo de respuesta automática del Chatbot o reenvío por WebSockets al panel
+            io.emit('nuevo-mensaje', { remoteJid, text });
+        }
+    });
+}
+
+// Ruta principal que muestra el estado y el código QR de forma visual
+app.get('/', (req, res) => {
+    res.send(`
+        <html>
+            <head><title>CRM WhatsApp - Hostinger</title></head>
+            <body style="font-family: Arial; text-align: center; margin-top: 50px;">
+                <h1>Panel CRM WhatsApp</h1>
+                <p>Estado: <b>${connectionStatus}</b></p>
+                ${qrCodeData ? <img src="${qrCodeData}" alt="QR WhatsApp" style="width:300px;height:300px;"/> : '<p>¡Ya estás conectado o generando sesión!</p>'}
+                <br><br>
+                <button onclick="location.reload()">Actualizar Estado / QR</button>
+            </body>
+        </html>
+    `);
+});
+
+// Endpoint para Envíos Masivos con retardo configurable anti-ban
+app.post('/enviar-masivo', async (req, res) => {
+    const { numeros, mensaje, delaySegundos } = req.body; // numeros es un array
+    if (!sock) return res.status(500).json({ error: 'WhatsApp no conectado' });
+
+    for (let numero of numeros) {
+        try {
+            const jid = numero.includes('@s.whatsapp.net') ? numero : ${numero}@s.whatsapp.net;
+            await sock.sendMessage(jid, { text: mensaje });
+            // Configuración del tiempo entre mensajes para proteger la cuenta
+            const pausa = (delaySegundos || 5) * 1000;
+            await new Promise(resolve => setTimeout(resolve, pausa));
+        } catch (e) {
+            console.error(Error enviando a ${numero}:, e);
+        }
+    }
+    res.json({ status: 'Envío masivo finalizado' });
+});
+
+io.on('connection', (socket) => {
+    console.log('Cliente web conectado al CRM en tiempo real');
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+    console.log(CRM corriendo en puerto ${PORT});
+    connectToWhatsApp();
+});
